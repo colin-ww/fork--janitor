@@ -1,0 +1,13 @@
+--- a/R/make_clean_names.R
++++ b/R/make_clean_names.R
+@@ -151,7 +151,9 @@
+       made_names,
+       case = case,
+       sep_in = sep_in,
+-      transliterations = transliterations,
++      # ascii = TRUE already ran Latin-ASCII above; snakecase re-running it is a
++      # no-op but slow (it calls stri_trans_list() once per name)
++      transliterations = if (ascii && identical(transliterations, "Latin-ASCII")) NULL else transliterations,
+       parsing_option = parsing_option,
+       numerals = numerals,
+       ...

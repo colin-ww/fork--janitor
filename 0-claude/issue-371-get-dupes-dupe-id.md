@@ -97,7 +97,21 @@ Both failure modes at once:
 
 And no error or warning. Cross-group dupes are exactly the ones you most want to catch.
 
-Right answer: ids `1, 1, 2, 2, 3, 3`. Post-hoc you get it with `ungroup() |> mutate(...) |> group_by(prov)`. Built in, `get_dupes(resp_id, dupe_id = TRUE)` gets it right because the id is added between steps 2 and 3, while still ungrouped.
+Right answer: ids `1, 1, 2, 2, 3, 3`.
+
+**Post-hoc fix: yes, just `ungroup()` first.** Regroup after if you need it:
+
+```r
+resp |>
+  get_dupes(resp_id) |>
+  ungroup() |>
+  mutate(dupe_id = consecutive_id(resp_id), .after = dupe_count) |>
+  group_by(prov)  # only if you want the grouping back
+```
+
+(`mutate(.by = ...)` won't help: dplyr errors if you use `.by` on already-grouped data.)
+
+Built in, `get_dupes(resp_id, dupe_id = TRUE)` gets it right with no extra step, because the id is added between steps 2 and 3, while still ungrouped.
 
 ## Should janitor add it? My take: yes
 
@@ -152,6 +166,42 @@ Candidates so far: `dupe_group`, `dupe_index` (issue), arg `add_dupe_index` + co
 
 My pick: `dupe_id`, with `dupe_group` as a fine second. Low stakes. Offer both on the issue and let sfirke choose.
 
+### Could the default later flip from off to on, lifecycle-style?
+
+Yes. Standard tidyverse pattern for changing a default (verified with lifecycle 1.0.5):
+
+```r
+get_dupes <- function(dat, ..., dupe_id = NULL) {
+  if (is.null(dupe_id)) {
+    lifecycle::deprecate_soft(  # later releases: deprecate_warn()
+      when = "3.0.0",
+      what = I("Calling `get_dupes()` without `dupe_id`"),
+      details = c(
+        i = "The default will change from `FALSE` to `TRUE` in janitor 3.1.0.",
+        i = "Set `dupe_id = FALSE` to keep the current output, or `TRUE` to opt in now."
+      )
+    )
+    dupe_id <- FALSE
+  }
+  ...
+}
+```
+
+Prints: *"Calling `get_dupes()` without `dupe_id` was deprecated in janitor 3.0.0. ℹ The default will change…"*
+
+Timeline:
+
+1. Release N: add arg, default `NULL` → `FALSE`, `deprecate_soft()`. Only warns direct users (global env, the package's own tests), not other packages calling it.
+2. Release N+1: `deprecate_warn()`. Warns everyone, once per 8 h.
+3. Release N+2: default `TRUE`, drop the warning.
+
+**But I wouldn't flip it for `dupe_id`.**
+
+- Every `get_dupes()` call without the arg warns for 1–2 releases. That's the most common call. Remember the `summarise()` "`.groups`" message: people found it noisy for years.
+- Flipping changes the output shape: `select(-dupe_count)`, `identical()`, snapshot tests, column positions all break.
+- The gain is a column most calls don't need (jzadra's point).
+- Better: opt-in forever. A global option like `options(janitor.dupe_id = TRUE)` would let you personally default it on, but the tidyverse design guide warns against options that change results (code behaves differently per machine). I'd skip that too.
+
 ## Bonus: get_dupes() is slow on ID-like keys
 
 Now has its own draft issue + verified patch: [`draft-issue-get-dupes-speed.md`](draft-issue-get-dupes-speed.md), [`get-dupes-speed.patch`](get-dupes-speed.patch). Summary below is from the first pass.
@@ -164,7 +214,7 @@ Found while benchmarking. 2M rows, key `(a, b)` with ~1.9M distinct combos, i.e.
 | `mutate(n(), .by)` instead of `add_count()` | 10.2 s |
 | `vctrs::vec_group_id()` + `tabulate()` | **0.3 s** (whole function) |
 
-- Why: `add_count()` evaluates `n()` once per group, i.e. ~1.9M R-level evaluations. Fine for `cyl`/`gear`, painful for IDs. At StatCan scale (20M-row files, ID checks) that's minutes.
+- Why: `add_count()` evaluates `n()` once per group, i.e. ~1.9M R-level evaluations. Fine for `cyl`/`gear`, painful for IDs. At large-survey scale (20M-row files, ID checks) that's minutes.
 - Fix (`get_dupes_fast()` in the prototype): count with `gid <- vctrs::vec_group_id(dat[var_names]); tabulate(gid, attr(gid, "n"))[gid]`. Output `identical()` to current on all 8 cases.
 - Needs `vctrs` in Imports. dplyr already hard-imports vctrs, so no new install.
 - One subtlety: `add_count()` drops data.frame row names, `mutate()` keeps them. The prototype sets `rownames(dat) <- NULL` to match. (Keeping them, e.g. mtcars car names, might be nicer, but that's a behaviour change.)

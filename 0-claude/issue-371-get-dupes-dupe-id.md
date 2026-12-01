@@ -58,9 +58,46 @@ NA keys: `NA`, `NaN` each get their own id in all three approaches (vctrs treats
 
 ### Gotchas that argue for building it in
 
-1. **Grouped input → wrong ids.** `get_dupes()` ignores groups for detection but returns the data regrouped. A post-hoc `mutate(consecutive_id(...))` then runs per group, so ids restart at 1 in each group. You must `ungroup()` first.
+1. **Grouped input → wrong ids.** Details in the next section. Short version: you must `ungroup()` first, and nothing warns you.
 2. **Spec repeated.** You type the key vars twice. With `get_dupes()` (no vars = all columns), you'd need `pick(-dupe_count)`. Not DRY.
 3. **Order dependency.** `consecutive_id()` is only right because of the #493 sort. Inside the function that is guaranteed; outside, any `arrange()` in between breaks it silently.
+
+### The grouped-input trap, step by step
+
+What `get_dupes()` does with a grouped data frame:
+
+1. Saves the groups, `ungroup()`s.
+2. Finds dupes over **all** rows (groups ignored on purpose; it says so in a once-per-session message, interactive only).
+3. **Regroups** the output, so your structure is preserved.
+
+Step 3 is the trap. Any `mutate()` you run next runs **once per group**. `consecutive_id()` then starts at 1 in each group.
+
+Example: survey responses grouped by province, checking for duplicate respondent IDs. `102` shows up in both AB and BC, a cross-province dupe:
+
+```r
+resp <- tibble(
+  prov    = c("AB", "AB", "AB", "BC", "BC", "BC"),
+  resp_id = c(101, 101, 102, 102, 201, 201)
+) |> group_by(prov)
+
+resp |> get_dupes(resp_id) |> mutate(dupe_id = consecutive_id(resp_id))
+#>   resp_id dupe_count prov  dupe_id
+#> 1     101          2 AB          1
+#> 2     101          2 AB          1
+#> 3     102          2 AB          2   <- same dupe set ...
+#> 4     102          2 BC          1   <- ... two different ids
+#> 5     201          2 BC          2   <- different set, same id as 102 in AB
+#> 6     201          2 BC          2
+```
+
+Both failure modes at once:
+
+- **One dupe set, two ids:** `102` is id 2 in AB and id 1 in BC.
+- **Two dupe sets, one id:** `101` (AB) and `102` (BC) are both id 1. `filter(dupe_id == 1)` returns both.
+
+And no error or warning. Cross-group dupes are exactly the ones you most want to catch.
+
+Right answer: ids `1, 1, 2, 2, 3, 3`. Post-hoc you get it with `ungroup() |> mutate(...) |> group_by(prov)`. Built in, `get_dupes(resp_id, dupe_id = TRUE)` gets it right because the id is added between steps 2 and 3, while still ungrouped.
 
 ## Should janitor add it? My take: yes
 
@@ -99,11 +136,25 @@ PR checklist:
 
 ### Design choices to settle with sfirke (comment on the issue first)
 
-- **Arg/column name.** Issue: `dupe_group` / `dupe_index`. jzadra: arg `add_dupe_index`, column `dupe_group`. I'd go `dupe_id` for both: matches dplyr (`cur_group_id()`, `consecutive_id()`) and the `dupe_count` prefix. Alternative: dplyr-style `name = NULL` (string = add column with that name).
+- **Arg/column name.** See "Naming" below.
 - **Numbering order.** Output order (biggest dupe set = 1). Follows from the #493 sort. Not key order.
 - **Position.** Right after `dupe_count`.
 
+### Naming: why `dupe_id`?
+
+Candidates so far: `dupe_group`, `dupe_index` (issue), arg `add_dupe_index` + column `dupe_group` (jzadra).
+
+- **Yes, partly to match dplyr.** `cur_group_id()`, `consecutive_id()`, `vctrs::vec_group_id()` all return "which group/run is this row in" as an integer. For tidyverse users, `_id` already means that.
+- **`dupe_` prefix** matches `dupe_count`. The two columns sort/select together (`starts_with("dupe_")`).
+- **Against `dupe_id`:** could be misread as "id of a duplicate row" (row-level), not "id of the dupe set". `dupe_group` says "group" outright. `dupe_group_id` is the clearest but long.
+- **Against `dupe_index`:** "index" usually means a row position (1..n), so it's the most ambiguous.
+- **Arg:** same name as the column, logical: `get_dupes(df, id, dupe_id = TRUE)`. Reads well and is easy to remember. dplyr-style `name = NULL` is more flexible but more to explain; overkill here.
+
+My pick: `dupe_id`, with `dupe_group` as a fine second. Low stakes. Offer both on the issue and let sfirke choose.
+
 ## Bonus: get_dupes() is slow on ID-like keys
+
+Now has its own draft issue + verified patch: [`draft-issue-get-dupes-speed.md`](draft-issue-get-dupes-speed.md), [`get-dupes-speed.patch`](get-dupes-speed.patch). Summary below is from the first pass.
 
 Found while benchmarking. 2M rows, key `(a, b)` with ~1.9M distinct combos, i.e. the classic "is `person_id` unique?" check:
 

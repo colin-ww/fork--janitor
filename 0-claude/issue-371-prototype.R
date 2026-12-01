@@ -51,9 +51,13 @@ get_dupes_fast <- function(dat, ..., dupe_id = FALSE) {
   nms <- rlang::syms(var_names)
 
   rownames(dat) <- NULL # add_count() drops row names; match that exactly
-  gid <- vctrs::vec_group_id(dat[var_names])
+  # unclass(): plain list of key cols. Avoids data.table's dt["x"] join
+  # semantics and sticky cols (e.g. sf geometry) that dat[var_names] would keep.
+  gid <- vctrs::vec_group_id(vctrs::new_data_frame(unclass(dat)[var_names]))
+  cnt <- tabulate(gid, attr(gid, "n"))[gid]
   dupes <- dat |>
-    dplyr::mutate(dupe_count = tabulate(gid, attr(gid, "n"))[gid]) |>
+    # .env: a data column named `cnt` must not shadow the local vector
+    dplyr::mutate(dupe_count = .env$cnt) |>
     dplyr::filter(dupe_count > 1) |>
     dplyr::select(!!!nms, dupe_count, dplyr::everything()) |>
     dplyr::arrange(dplyr::desc(dupe_count), !!!nms)
@@ -76,7 +80,12 @@ cases <- list(
   na_keys      = \(f) f(tibble(k = c(NA, NA, 1, 1, 2, NaN, NaN), v = 1:7), k),
   grouped      = \(f) f(group_by(mtcars, am), cyl, gear),
   no_dupes     = \(f) suppressMessages(f(mtcars, mpg, wt, qsec)),
-  col_named_n  = \(f) f(tibble(n = c(1, 1, 2), `a b` = c(1, 1, 1)), n, `a b`)
+  col_named_n  = \(f) f(tibble(n = c(1, 1, 2), `a b` = c(1, 1, 1)), n, `a b`),
+  types        = \(f) f(tibble(fct = factor(c("a", "a", "b"), levels = c("a", "b", "z")),
+                               dt = as.Date("2020-01-01") + c(0, 0, 1),
+                               chr = c("x", "x", "y")), fct, dt, chr),
+  data_table   = \(f) f(data.table::as.data.table(mtcars), cyl, gear),
+  shadow_names = \(f) f(tibble(gid = c(1, 1, 2), cnt = c(5, 5, 5)), gid)
 )
 ref <- purrr::map(cases, \(cs) suppressMessages(cs(get_dupes)))
 purrr::imap_lgl(cases, \(cs, nm) identical(cs(get_dupes_id), ref[[nm]])) |> print()
@@ -84,15 +93,40 @@ purrr::imap_lgl(cases, \(cs, nm) identical(cs(get_dupes_fast), ref[[nm]])) |> pr
 
 # --- Demo ---------------------------------------------------------------------
 mtcars |> get_dupes_id(cyl, gear, dupe_id = TRUE) |> distinct(cyl, gear, dupe_count, dupe_id) |> print()
-# grouped input: ids span groups (detection ignores groups, as get_dupes does)
-mtcars |> group_by(am) |> get_dupes_id(cyl, gear, dupe_id = TRUE) |>
-  distinct(am, cyl, gear, dupe_id) |> arrange(dupe_id) |> print()
 
-# --- Timing: 2M rows, high-cardinality key (typical "is this ID unique?") ------
+# Grouped input: why post-hoc consecutive_id() goes wrong.
+# get_dupes() ungroups -> finds dupes over ALL rows -> regroups the output.
+# A mutate() afterwards then runs once PER GROUP, so ids restart in each group.
+resp <- tibble(
+  prov    = c("AB", "AB", "AB", "BC", "BC", "BC"),
+  resp_id = c(101, 101, 102, 102, 201, 201)
+) |> group_by(prov)
+resp |> get_dupes(resp_id) |> mutate(dupe_id = consecutive_id(resp_id)) |> print()  # wrong
+resp |> get_dupes_id(resp_id, dupe_id = TRUE) |> print()                             # right
+
+# --- Timing: 1M rows, low -> high key cardinality ----------------------------
+# High cardinality = the classic "is this ID unique?" check.
 set.seed(1)
-big <- tibble(a = sample(1e5, 2e6, TRUE), b = sample(letters, 2e6, TRUE), v = runif(2e6))
-bench <- \(lab, e) cat(sprintf("%-32s %6.2fs\n", lab, system.time(e)[["elapsed"]]))
-bench("janitor::get_dupes",           r1 <- get_dupes(big, a, b))
-bench("get_dupes_id(dupe_id = TRUE)", r2 <- get_dupes_id(big, a, b, dupe_id = TRUE))
-bench("get_dupes_fast(dupe_id = TRUE)", r3 <- get_dupes_fast(big, a, b, dupe_id = TRUE))
-cat("fast == patched:", identical(r2, r3), "\n")
+n <- 1e6
+big <- tibble(
+  g10   = sample(10, n, TRUE),                   # 10 groups
+  g10k  = sample(1e4, n, TRUE),                  # ~10k groups
+  id    = sample(1e7, n, TRUE),                  # ~950k groups, few dupes
+  chr   = sample(c(letters, LETTERS), n, TRUE),
+  v     = runif(n)
+)
+specs <- list(
+  "10 groups"      = rlang::exprs(g10),
+  "10k groups"     = rlang::exprs(g10k),
+  "~1M groups"     = rlang::exprs(id),
+  "~520k groups, 2 keys (int + chr)" = rlang::exprs(g10k, chr)
+)
+timings <- purrr::imap(specs, \(vars, lab) {
+  bench::mark(
+    current = get_dupes(big, !!!vars),
+    vctrs   = get_dupes_fast(big, !!!vars),
+    iterations = 3, check = TRUE, filter_gc = FALSE
+  ) |>
+    transmute(keys = lab, version = as.character(expression), median, mem_alloc)
+}) |> bind_rows()
+print(timings, n = Inf)

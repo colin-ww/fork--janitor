@@ -21,6 +21,7 @@ Lives on a side branch only. **Not for merging** into `main` or upstream.
 | [#5](https://github.com/colin-ww/fork--janitor/issues/5) | Idea: variable types header in tabyl print |
 | [#6](https://github.com/colin-ww/fork--janitor/issues/6) | `make_clean_names()` / `clean_names()` ~13x faster (patch ready) |
 | [#7](https://github.com/colin-ww/fork--janitor/issues/7) | Link: tabyl2 repo |
+| [#8](https://github.com/colin-ww/fork--janitor/issues/8) | Lazy inputs (dtplyr/dbplyr): `collect()` or stay lazy; duckplyr-friendly verbs |
 
 Related repo: [colin-ww/tabyl2](https://github.com/colin-ww/tabyl2) (tabyl redesign; private). Its issues #2 (print row/col cap) and #3 (link here).
 
